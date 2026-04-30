@@ -3,11 +3,19 @@ const express = require('express');
 const cors = require('cors');
 const Razorpay = require('razorpay');
 const crypto = require('crypto');
+const mongoose = require('mongoose');
+const Order = require('./models/Order');
 
 const app = express();
 
 app.use(cors());
 app.use(express.json());
+
+// Connect to MongoDB
+const mongoURI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/crave';
+mongoose.connect(mongoURI)
+  .then(() => console.log('Connected to MongoDB'))
+  .catch(err => console.error('MongoDB connection error:', err));
 
 // Initialize Razorpay
 const razorpay = new Razorpay({
@@ -25,12 +33,23 @@ app.post('/api/create-order', async (req, res) => {
       currency,
       receipt: `receipt_${Date.now()}`,
     };
+    
 
     const order = await razorpay.orders.create(options);
 
     if (!order) {
       return res.status(500).send('Error creating Razorpay order');
     }
+
+    // Save order to the database
+    const newOrder = new Order({
+      amount: order.amount / 100, // storing original amount (not in paise)
+      currency: order.currency,
+      receipt: order.receipt,
+      razorpay_order_id: order.id,
+      status: 'created'
+    });
+    await newOrder.save();
 
     // Pass the public key_id to the frontend so it doesn't need to be hardcoded
     res.json({ ...order, key_id: razorpay.key_id });
@@ -41,7 +60,7 @@ app.post('/api/create-order', async (req, res) => {
 });
 
 // Endpoint to verify payment
-app.post('/api/verify-payment', (req, res) => {
+app.post('/api/verify-payment', async (req, res) => {
   const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
 
   if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
@@ -60,9 +79,19 @@ app.post('/api/verify-payment', (req, res) => {
   const isAuthentic = expectedSignature === razorpay_signature;
 
   if (isAuthentic) {
-    // Payment verified successfully
-    // In a real application, you would save the order details to a database here
-    res.json({ status: 'success', message: 'Payment verified successfully' });
+    try {
+      // Payment verified successfully
+      // Update order in database
+      await Order.findOneAndUpdate(
+        { razorpay_order_id: razorpay_order_id },
+        { razorpay_payment_id: razorpay_payment_id, status: 'paid' },
+        { new: true }
+      );
+      res.json({ status: 'success', message: 'Payment verified successfully' });
+    } catch (err) {
+      console.error('Error updating order:', err);
+      res.status(500).json({ status: 'error', message: 'Database update failed' });
+    }
   } else {
     // Verification failed
     res.status(400).json({ status: 'failure', message: 'Invalid payment signature' });
